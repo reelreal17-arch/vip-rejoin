@@ -1,5 +1,6 @@
 package com.viprejoin.app;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -11,6 +12,7 @@ import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
@@ -28,6 +30,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
@@ -42,7 +45,7 @@ public class MainActivity extends Activity {
     private EditText link;
     private Spinner apps;
     private CheckBox root;
-    private Button start, overlay;
+    private Button start, overlay, install;
     private TextView status, log;
 
     @Override protected void onCreate(Bundle saved) {
@@ -75,9 +78,9 @@ public class MainActivity extends Activity {
         overlay.setOnClickListener(v -> askOverlay());
         add(page, overlay, 8);
 
-        Button copy = button("Copy Delta script", GRAY, TEXT);
-        copy.setOnClickListener(v -> copyScript());
-        add(page, copy, 8);
+        install = button("Put script in auto execute", GRAY, TEXT);
+        install.setOnClickListener(v -> installScript());
+        add(page, install, 8);
 
         add(page, text("Roblox app", 14, SOFT, false), 20);
         apps = new Spinner(this);
@@ -131,9 +134,9 @@ public class MainActivity extends Activity {
             askOverlay();
             return;
         }
-        int picked = apps.getSelectedItemPosition();
+        if (canSaveFiles()) installScript(); // keeps the script in Delta up to date
         prefs.edit().putString(RejoinService.LINK, url)
-                .putString(RejoinService.APP, packages.get(picked == AdapterView.INVALID_POSITION ? 0 : picked))
+                .putString(RejoinService.APP, pickedApp())
                 .putBoolean(RejoinService.ROOT, root.isChecked()).commit();
         startForegroundService(new Intent(this, RejoinService.class));
     }
@@ -146,16 +149,52 @@ public class MainActivity extends Activity {
         startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
     }
 
-    private void copyScript() {
+    private boolean canSaveFiles() {
+        return checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /** Asks for storage access if needed, then saves the script in Delta's auto execute folder. */
+    private void installScript() {
+        if (!canSaveFiles()) {
+            requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1);
+            return;
+        }
+        try {
+            String script = readScript();
+            List<File> saved = ScriptInstaller.install(Environment.getExternalStorageDirectory(), pickedApp(), script);
+            if (saved.isEmpty()) {
+                getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("Delta script", script));
+                RejoinService.log("Couldn't find Delta's folder. Open Delta once, then try again. The script was copied instead.");
+                toast("Couldn't find Delta's folder, so I copied the script instead");
+                return;
+            }
+            for (File folder : saved) RejoinService.log("Script saved in " + folder.getPath());
+            install.setText("Script is in auto execute \u2713");
+            toast("Saved. Make sure Auto Execute is on in Delta's settings.");
+        } catch (IOException e) {
+            RejoinService.log("Couldn't save the script: " + e.getMessage());
+            toast("Couldn't save the script");
+        }
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] names, int[] results) {
+        if (canSaveFiles()) installScript();
+        else toast("It needs storage access to put the script in Delta's folder");
+    }
+
+    private String readScript() throws IOException {
         try (InputStream in = getAssets().open("rejoin_signal.lua")) {
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             byte[] buffer = new byte[4096];
             for (int n; (n = in.read(buffer)) > 0; ) out.write(buffer, 0, n);
-            getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("Delta script", out.toString("UTF-8")));
-            toast("Copied. Paste it into Delta's auto exec.");
-        } catch (IOException e) {
-            toast("Couldn't copy it");
+            return out.toString("UTF-8");
         }
+    }
+
+    private String pickedApp() {
+        int picked = apps.getSelectedItemPosition();
+        return packages.get(picked == AdapterView.INVALID_POSITION ? 0 : picked);
     }
 
     private final Runnable refresh = new Runnable() {

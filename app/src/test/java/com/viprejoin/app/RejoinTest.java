@@ -3,11 +3,16 @@ package com.viprejoin.app;
 import static com.viprejoin.app.RejoinBrain.Action.*;
 import static org.junit.Assert.*;
 
+import java.io.File;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.file.Files;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
 public class RejoinTest {
     @Test public void links() {
@@ -73,6 +78,39 @@ public class RejoinTest {
         t = next(b, t, t + 200_000, WARN_NO_SCRIPT);
         assertEquals(-1, next(b, t, t + 3_600_000, NONE));
         assertTrue("a late signal still works", b.onAlive(t + 3_700_000));
+    }
+
+    @Rule public TemporaryFolder sd = new TemporaryFolder();
+
+    private String installed(String folder) throws Exception {
+        String[] names = new File(sd.getRoot(), folder).list();
+        Arrays.sort(names);
+        return Arrays.toString(names);
+    }
+
+    @Test public void installsIntoDeltaFolder() throws Exception {
+        sd.newFolder("Delta", "Autoexecute"); sd.newFolder("Delta", "Scripts"); sd.newFolder("Download");
+        assertEquals(1, ScriptInstaller.install(sd.getRoot(), "com.roblox.client", "one").size());
+        assertEquals("[VipRejoin.lua, VipRejoin.txt]", installed("Delta/Autoexecute"));
+        ScriptInstaller.install(sd.getRoot(), "com.roblox.client", "two");
+        assertEquals("two", new String(Files.readAllBytes(new File(sd.getRoot(), "Delta/Autoexecute/VipRejoin.lua").toPath())));
+    }
+
+    @Test public void matchesYourOtherScripts() throws Exception {
+        sd.newFolder("Delta", "Autoexecute"); sd.newFolder("Delta", "Scripts");
+        sd.newFile("Delta/Scripts/atlas.txt"); sd.newFile("Delta/Autoexecute/mentrice.txt");
+        ScriptInstaller.install(sd.getRoot(), "com.roblox.client", "x");
+        assertEquals("[VipRejoin.txt, mentrice.txt]", installed("Delta/Autoexecute"));
+    }
+
+    @Test public void findsOtherPlaces() throws Exception {
+        assertEquals("no Delta at all", 0, ScriptInstaller.install(sd.getRoot(), "com.roblox.client", "x").size());
+        sd.newFolder("Android", "data", "com.roblox.client", "files", "delta", "autoexec");
+        assertEquals(1, ScriptInstaller.install(sd.getRoot(), "com.roblox.client", "x").size());
+        assertEquals(0, ScriptInstaller.install(sd.getRoot(), "com.other", "x").size());
+        sd.newFolder("Delta");
+        assertEquals("makes the folder", 1, ScriptInstaller.install(sd.getRoot(), "com.other", "x").size());
+        assertTrue(new File(sd.getRoot(), "Delta/Autoexecute/VipRejoin.lua").isFile());
     }
 
     @Test public void server() throws Exception {
