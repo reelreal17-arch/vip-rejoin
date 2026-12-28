@@ -28,6 +28,7 @@ public class RejoinService extends Service implements SignalServer.Listener {
     static final String PREFS = "settings", LINK = "link", APP = "app", ROOT = "root", RUNNING = "running";
     static final String ACTION_STOP = "stop";
     private static final String CHANNEL = "rejoin";
+    private static final long START_WAIT = 12_000;
 
     static volatile boolean active;
     static volatile String status = "Stopped";
@@ -38,9 +39,9 @@ public class RejoinService extends Service implements SignalServer.Listener {
     private SignalServer server;
     private PowerManager.WakeLock wakeLock;
     private RejoinBrain brain;
-    private String deepLink, robloxApp;
+    private String deepLink, webLink, robloxApp;
     private boolean useRoot;
-    private int rejoins;
+    private int rejoins, nudges;
 
     static String logText() {
         synchronized (LOG) {
@@ -73,6 +74,7 @@ public class RejoinService extends Service implements SignalServer.Listener {
         }
         prefs.edit().putBoolean(RUNNING, true).apply();
         shutDown();
+        webLink = prefs.getString(LINK, "").trim();
         begin(link, prefs.getString(APP, "com.roblox.client"), prefs.getBoolean(ROOT, false));
         return START_STICKY;
     }
@@ -107,6 +109,12 @@ public class RejoinService extends Service implements SignalServer.Listener {
                 log(brain.reason + ", rejoining (#" + rejoins + ")");
                 join();
                 break;
+            case NUDGE:
+                log("Not loading in yet, sending the link again");
+                nudges++;
+                sendLink(nudges % 2 == 0); // every other time as a normal web link
+                brain.onNudge(SystemClock.elapsedRealtime());
+                break;
             case WARN_NO_SCRIPT:
                 log("Never heard from Delta. Check that the script is in auto exec. Not retrying, so you don't get kicked for nothing.");
                 setStatus("No signal from Delta");
@@ -116,8 +124,9 @@ public class RejoinService extends Service implements SignalServer.Listener {
         handler.postDelayed(this::tick, 1000);
     }
 
-    /** Closes Roblox, then opens the VIP link. */
+    /** Closes Roblox, opens it fresh, waits for its home screen, then sends the VIP link. */
     private void join() {
+        RejoinBrain mine = brain;
         setStatus("Joining...");
         if (!(useRoot && closeWithRoot())) {
             // Without root an app can only be closed once it's in the background, so go home first
@@ -130,11 +139,25 @@ public class RejoinService extends Service implements SignalServer.Listener {
             manager.killBackgroundProcesses(robloxApp);
         }
         SystemClock.sleep(1500);
-        brain.onJoin(SystemClock.elapsedRealtime());
+        if (!active || brain != mine) return; // Stop was pressed meanwhile
+        // Roblox ignores a link that arrives while it's still starting up
+        Intent home = getPackageManager().getLaunchIntentForPackage(robloxApp);
+        if (home != null) {
+            startActivity(home.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            log("Opened Roblox, waiting for it to start");
+            SystemClock.sleep(START_WAIT);
+            if (!active || brain != mine) return;
+        }
+        nudges = 0;
+        sendLink(false);
+        mine.onJoin(SystemClock.elapsedRealtime());
+    }
+
+    private void sendLink(boolean asWebLink) {
         try {
-            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(deepLink)).setPackage(robloxApp)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP));
-            log("Opened the VIP link");
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(asWebLink ? webLink : deepLink)).setPackage(robloxApp)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            log(asWebLink ? "Sent the VIP link (web version)" : "Sent the VIP link");
         } catch (RuntimeException e) {
             log("Couldn't open Roblox (" + robloxApp + "): " + e.getMessage());
         }
@@ -162,6 +185,11 @@ public class RejoinService extends Service implements SignalServer.Listener {
             if (current.onAlive(now)) {
                 log("In game");
                 setStatus("In game" + (rejoins > 0 ? " (rejoined " + rejoins + "x)" : ""));
+            }
+        } else if (name.equals("loading")) {
+            if (current.onLoading(now)) {
+                log("Loading into the game");
+                setStatus("Loading in...");
             }
         } else if (current.onKicked(now)) {
             log("Delta says you got disconnected");

@@ -27,6 +27,7 @@ public class RejoinTest {
     private static long next(RejoinBrain b, long from, long until, RejoinBrain.Action want) {
         for (long t = from; t <= until; t += 1000) {
             RejoinBrain.Action a = b.tick(t);
+            if (a == NUDGE && want != NUDGE) { b.onNudge(t); continue; }
             if (a != NONE) { assertEquals(want, a); return t; }
         }
         return -1;
@@ -56,10 +57,10 @@ public class RejoinTest {
         b.onJoin(50_000);
         assertFalse("late message from the old session", b.onKicked(51_000));
         assertFalse(b.onAlive(52_000));
-        assertEquals(170_000, next(b, 51_000, 400_000, JOIN)); // got stuck loading
-        b.onJoin(171_000);
-        assertTrue(b.onAlive(200_000));
-        assertEquals(NONE, b.tick(201_000));
+        assertEquals(200_000, next(b, 51_000, 400_000, JOIN)); // got stuck loading
+        b.onJoin(201_000);
+        assertTrue(b.onAlive(230_000));
+        assertEquals(NONE, b.tick(231_000));
     }
 
     @Test public void keepsTryingOnceTheScriptIsKnownToWork() {
@@ -78,6 +79,18 @@ public class RejoinTest {
         t = next(b, t, t + 200_000, WARN_NO_SCRIPT);
         assertEquals(-1, next(b, t, t + 3_600_000, NONE));
         assertTrue("a late signal still works", b.onAlive(t + 3_700_000));
+    }
+
+    @Test public void sendsLinkAgainWhenStuckOnHomeScreen() {
+        RejoinBrain b = new RejoinBrain();
+        b.onJoin(0);
+        assertEquals(40_000, next(b, 0, 100_000, NUDGE)); b.onNudge(40_000);
+        assertEquals(80_000, next(b, 41_000, 100_000, NUDGE)); b.onNudge(80_000);
+        assertEquals("only twice, then starts over", 150_000, next(b, 81_000, 300_000, JOIN));
+        b.onJoin(150_000);
+        assertTrue(b.onLoading(170_000));
+        assertFalse(b.onLoading(171_000));
+        assertEquals("slow loading is left alone", 300_000, next(b, 172_000, 400_000, JOIN));
     }
 
     @Rule public TemporaryFolder sd = new TemporaryFolder();
@@ -117,13 +130,13 @@ public class RejoinTest {
         List<String> got = new CopyOnWriteArrayList<>();
         SignalServer s = new SignalServer(got::add);
         s.start();
-        for (String path : new String[]{"alive", "kicked", "nope"}) {
+        for (String path : new String[]{"loading", "alive", "kicked", "nope"}) {
             HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:8765/" + path).openConnection();
             assertEquals(path.equals("nope") ? 404 : 200, c.getResponseCode());
         }
         s.quit();
         s.join(3000);
         assertFalse(s.isAlive());
-        assertEquals("[alive, kicked]", got.toString());
+        assertEquals("[loading, alive, kicked]", got.toString());
     }
 }

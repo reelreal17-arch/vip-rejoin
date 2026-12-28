@@ -8,10 +8,6 @@ local env = getgenv and getgenv() or _G
 local session = {}
 env.RejoinSignal = session
 
-if not game:IsLoaded() then game.Loaded:Wait() end
-local player = game:GetService("Players").LocalPlayer
-if not player.Character then player.CharacterAdded:Wait() end
-
 local warned = false
 local function send(name)
     local ok, res = pcall(httpRequest, { Url = BASE .. name, Method = "GET" })
@@ -23,6 +19,7 @@ local function send(name)
     return worked
 end
 
+send("loading") -- the game opened, even if it is still loading
 local kicked = false
 local function onDisconnect()
     if kicked then return end
@@ -34,13 +31,17 @@ local function onDisconnect()
 end
 
 -- Roblox shows its "Disconnected" box here when you get kicked or lose connection
-pcall(function()
+task.spawn(pcall, function()
     local overlay = game:GetService("CoreGui"):WaitForChild("RobloxPromptGui", 10):WaitForChild("promptOverlay", 10)
     overlay.ChildAdded:Connect(function(child)
         if child.Name == "ErrorPrompt" then onDisconnect() end
     end)
     if overlay:FindFirstChild("ErrorPrompt") then task.spawn(onDisconnect) end
 end)
+
+if not game:IsLoaded() then game.Loaded:Wait() end
+local player = game:GetService("Players").LocalPlayer
+if not player.Character then player.CharacterAdded:Wait() end
 
 while env.RejoinSignal == session and not kicked do
     send("alive")

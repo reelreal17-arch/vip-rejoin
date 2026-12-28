@@ -26,7 +26,8 @@ final class SignalServer extends Thread {
             try (Socket client = socket.accept()) {
                 client.setSoTimeout(3000);
                 String line = firstLine(client.getInputStream());
-                String name = line.contains(" /alive") ? "alive" : line.contains(" /kicked") ? "kicked" : null;
+                String name = line.contains(" /alive") ? "alive" : line.contains(" /kicked") ? "kicked"
+                        : line.contains(" /loading") ? "loading" : null;
                 if (name != null) listener.onSignal(name);
                 client.getOutputStream().write(("HTTP/1.1 " + (name != null ? "200 OK" : "404 Not Found")
                         + "\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").getBytes("US-ASCII"));
