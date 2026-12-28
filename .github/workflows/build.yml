@@ -22,8 +22,12 @@ jobs:
       # Keeps the same signing key between builds, so updates install over the old app
       - uses: actions/cache@v4
         with:
-          path: ~/.android/debug.keystore
-          key: debug-keystore-v1
+          path: signing/app.keystore
+          key: app-keystore-v1
+      - name: Make the signing key the first time
+        run: |
+          mkdir -p signing
+          [ -f signing/app.keystore ] || keytool -genkeypair -keystore signing/app.keystore -storepass android -keypass android -alias app -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=VIP Rejoin"
       - run: gradle testDebugUnitTest assembleDebug --no-daemon
       - run: cp app/build/outputs/apk/debug/app-debug.apk VipRejoin.apk
       - uses: actions/upload-artifact@v4

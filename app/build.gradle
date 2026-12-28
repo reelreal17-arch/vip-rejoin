@@ -11,6 +11,11 @@ android {
         versionCode Integer.parseInt(System.getenv('GITHUB_RUN_NUMBER') ?: '1')
         versionName "1.${versionCode}"
     }
+    // GitHub makes this key once and reuses it, so new versions install over old ones
+    def key = rootProject.file('signing/app.keystore')
+    if (key.exists()) {
+        signingConfigs { debug { storeFile key; storePassword 'android'; keyAlias 'app'; keyPassword 'android' } }
+    }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_1_8
         targetCompatibility JavaVersion.VERSION_1_8
