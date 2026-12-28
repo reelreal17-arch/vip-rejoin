@@ -1,0 +1,91 @@
+package com.viprejoin.app;
+
+import static com.viprejoin.app.RejoinBrain.Action.*;
+import static org.junit.Assert.*;
+
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import org.junit.Test;
+
+public class RejoinTest {
+    @Test public void links() {
+        assertEquals("roblox://navigation/share_links?code=abc123&type=Server", VipLink.toDeepLink("https://www.roblox.com/share?code=abc123&type=Server"));
+        assertEquals("roblox://navigation/share_links?code=abc123&type=Server", VipLink.toDeepLink(" https://www.roblox.com/share?type=Server&code=abc123 "));
+        assertEquals("roblox://placeId=1537690962&linkCode=777", VipLink.toDeepLink("https://www.roblox.com/games/1537690962/Bee-Swarm-Simulator?privateServerLinkCode=777"));
+        for (String bad : new String[]{null, "", "hello", "https://evil.com/share?code=abc", "https://www.roblox.com/games/1537690962/Bee", "https://www.roblox.com/share?code=abc&type=ExperienceInvite"})
+            assertNull(bad, VipLink.toDeepLink(bad));
+    }
+
+    /** Runs the clock one second at a time and returns when it first acts. */
+    private static long next(RejoinBrain b, long from, long until, RejoinBrain.Action want) {
+        for (long t = from; t <= until; t += 1000) {
+            RejoinBrain.Action a = b.tick(t);
+            if (a != NONE) { assertEquals(want, a); return t; }
+        }
+        return -1;
+    }
+
+    @Test public void staysPutWhileInGame() {
+        RejoinBrain b = new RejoinBrain();
+        b.onJoin(0);
+        for (long t = 30_000; t < 3_600_000; t += 5_000) { b.onAlive(t); assertEquals(NONE, b.tick(t + 1000)); }
+        assertTrue(b.isInGame());
+    }
+
+    @Test public void rejoinsWhenSignalStops() {
+        RejoinBrain b = new RejoinBrain();
+        b.onJoin(0);
+        assertTrue(b.onAlive(30_000));
+        assertEquals(70_000, next(b, 31_000, 200_000, JOIN));
+    }
+
+    @Test public void rejoinsAfterKickAndOnlyOnce() {
+        RejoinBrain b = new RejoinBrain();
+        b.onJoin(0);
+        b.onAlive(30_000);
+        assertTrue(b.onKicked(40_000));
+        assertFalse(b.onKicked(42_000));
+        assertEquals(45_000, next(b, 40_000, 200_000, JOIN));
+        b.onJoin(50_000);
+        assertFalse("late message from the old session", b.onKicked(51_000));
+        assertFalse(b.onAlive(52_000));
+        assertEquals(170_000, next(b, 51_000, 400_000, JOIN)); // got stuck loading
+        b.onJoin(171_000);
+        assertTrue(b.onAlive(200_000));
+        assertEquals(NONE, b.tick(201_000));
+    }
+
+    @Test public void keepsTryingOnceTheScriptIsKnownToWork() {
+        RejoinBrain b = new RejoinBrain();
+        b.onJoin(0);
+        b.onAlive(10_000);
+        long t = next(b, 10_000, 100_000, JOIN);
+        for (int i = 0; i < 20; i++) { b.onJoin(t); t = next(b, t, t + 200_000, JOIN); assertTrue(t > 0); }
+    }
+
+    @Test public void givesUpIfTheScriptNeverAnswers() {
+        RejoinBrain b = new RejoinBrain();
+        b.onJoin(0);
+        long t = next(b, 0, 200_000, JOIN); b.onJoin(t);
+        t = next(b, t, t + 200_000, JOIN); b.onJoin(t);
+        t = next(b, t, t + 200_000, WARN_NO_SCRIPT);
+        assertEquals(-1, next(b, t, t + 3_600_000, NONE));
+        assertTrue("a late signal still works", b.onAlive(t + 3_700_000));
+    }
+
+    @Test public void server() throws Exception {
+        List<String> got = new CopyOnWriteArrayList<>();
+        SignalServer s = new SignalServer(got::add);
+        s.start();
+        for (String path : new String[]{"alive", "kicked", "nope"}) {
+            HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:8765/" + path).openConnection();
+            assertEquals(path.equals("nope") ? 404 : 200, c.getResponseCode());
+        }
+        s.quit();
+        s.join(3000);
+        assertFalse(s.isAlive());
+        assertEquals("[alive, kicked]", got.toString());
+    }
+}

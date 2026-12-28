@@ -1,0 +1,21 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'com.viprejoin.app'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.viprejoin.app'
+        minSdk 26
+        targetSdk 29 // Android 10
+        versionCode Integer.parseInt(System.getenv('GITHUB_RUN_NUMBER') ?: '1')
+        versionName "1.${versionCode}"
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+    lint { abortOnError false; checkReleaseBuilds false }
+}
+
+dependencies { testImplementation 'junit:junit:4.13.2' }
