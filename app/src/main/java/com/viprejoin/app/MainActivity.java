@@ -45,7 +45,7 @@ public class MainActivity extends Activity {
     private EditText link;
     private Spinner apps;
     private CheckBox root;
-    private Button start, overlay, install;
+    private Button start, overlay, usage, install;
     private TextView status, log;
 
     @Override protected void onCreate(Bundle saved) {
@@ -77,6 +77,17 @@ public class MainActivity extends Activity {
         overlay = button("Allow \"Display over other apps\"", RED, TEXT);
         overlay.setOnClickListener(v -> askOverlay());
         add(page, overlay, 8);
+
+        usage = button("Allow \"Usage access\" (sees when Roblox closes)", RED, TEXT);
+        usage.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS));
+                toast("Pick VIP Rejoin and turn it on");
+            } catch (RuntimeException e) {
+                toast("This phone doesn't have that setting");
+            }
+        });
+        add(page, usage, 8);
 
         install = button("Put script in auto execute", GRAY, TEXT);
         install.setOnClickListener(v -> installScript());
@@ -208,6 +219,7 @@ public class MainActivity extends Activity {
             apps.setEnabled(!on);
             root.setEnabled(!on);
             overlay.setVisibility(Settings.canDrawOverlays(MainActivity.this) ? View.GONE : View.VISIBLE);
+            usage.setVisibility(ScreenWatch.allowed(MainActivity.this) ? View.GONE : View.VISIBLE);
             String lines = RejoinService.logText();
             if (!lines.contentEquals(log.getText())) log.setText(lines);
             handler.postDelayed(this, 500);

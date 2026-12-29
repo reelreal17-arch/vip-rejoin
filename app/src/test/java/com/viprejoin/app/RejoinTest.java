@@ -28,6 +28,7 @@ public class RejoinTest {
         for (long t = from; t <= until; t += 1000) {
             RejoinBrain.Action a = b.tick(t);
             if (a == NUDGE && want != NUDGE) { b.onNudge(t); continue; }
+            if (a == RESUME && want != RESUME) { b.onResume(t); continue; }
             if (a != NONE) { assertEquals(want, a); return t; }
         }
         return -1;
@@ -51,11 +52,11 @@ public class RejoinTest {
         RejoinBrain b = new RejoinBrain();
         b.onJoin(0);
         b.onAlive(30_000);
-        assertTrue(b.onKicked(40_000));
-        assertFalse(b.onKicked(42_000));
+        assertTrue(b.onKicked(40_000, "Kicked"));
+        assertFalse(b.onKicked(42_000, "Kicked"));
         assertEquals(45_000, next(b, 40_000, 200_000, JOIN));
         b.onJoin(50_000);
-        assertFalse("late message from the old session", b.onKicked(51_000));
+        assertFalse("late message from the old session", b.onKicked(51_000, "Kicked"));
         assertFalse(b.onAlive(52_000));
         assertEquals(200_000, next(b, 51_000, 400_000, JOIN)); // got stuck loading
         b.onJoin(201_000);
@@ -91,6 +92,72 @@ public class RejoinTest {
         assertTrue(b.onLoading(170_000));
         assertFalse(b.onLoading(171_000));
         assertEquals("slow loading is left alone", 300_000, next(b, 172_000, 400_000, JOIN));
+    }
+
+    @Test public void closedWhilePlaying() {
+        RejoinBrain b = new RejoinBrain();
+        b.onJoin(0);
+        b.onAlive(30_000);
+        assertEquals("signal still coming, so other apps on top don't matter", NONE, b.tick(35_000, 60_000));
+        assertEquals(RESUME, b.tick(41_000, 10_000));
+        b.onResume(41_000);
+        assertEquals(NONE, b.tick(42_000, 0));
+        assertEquals("was closed", JOIN, b.tick(70_000, 0));
+    }
+
+    @Test public void onlyInTheBackground() {
+        RejoinBrain b = new RejoinBrain();
+        b.onJoin(0);
+        b.onAlive(30_000);
+        assertEquals(50_000, next(b, 31_000, 60_000, RESUME));
+        b.onResume(50_000);
+        assertFalse(b.onAlive(55_000));
+        assertEquals("came back, no rejoin", NONE, b.tick(74_000));
+        assertEquals("works again next time", RESUME, b.tick(76_000));
+    }
+
+    @Test public void closedWhileLoading() {
+        RejoinBrain b = new RejoinBrain();
+        b.onJoin(0);
+        b.onLoading(10_000);
+        assertEquals(RESUME, b.tick(20_000, 10_000));
+        b.onResume(20_000);
+        assertEquals("sends the link again soon", 40_000, next(b, 21_000, 100_000, NUDGE));
+    }
+
+    @Test public void closedWithoutScript() {
+        RejoinBrain b = new RejoinBrain();
+        long t = 0;
+        b.onJoin(t);
+        for (int i = 0; i < 2; i++) { t = next(b, t, t + 200_000, JOIN); b.onJoin(t); }
+        t = next(b, t, t + 200_000, WARN_NO_SCRIPT);
+        assertEquals("left alone while it's open", -1, next(b, t, t + 600_000, NONE));
+        for (int i = 0; i < 5; i++) {
+            t += 700_000;
+            assertEquals(JOIN, b.tick(t, 10_000));
+            b.onJoin(t);
+            assertEquals(NONE, b.tick(t + 5_000, 5_000));
+            assertEquals(-1, next(b, t + 1000, t + 600_000, NONE));
+        }
+    }
+
+    @Test public void appRestarted() {
+        RejoinBrain b = new RejoinBrain();
+        b.onRestart(1_000_000);
+        b.onAlive(1_004_000);
+        assertEquals("game was fine", NONE, b.tick(1_010_000));
+        b = new RejoinBrain();
+        b.onRestart(1_000_000);
+        assertEquals("game was gone", 1_040_000, next(b, 1_000_000, 1_100_000, JOIN));
+    }
+
+    @Test public void frozen() {
+        RejoinBrain b = new RejoinBrain();
+        b.onJoin(0);
+        b.onAlive(30_000);
+        b.onKicked(60_000, "Game froze");
+        assertEquals(65_000, next(b, 60_000, 90_000, JOIN));
+        assertEquals("Game froze", b.reason);
     }
 
     @Rule public TemporaryFolder sd = new TemporaryFolder();
@@ -130,13 +197,13 @@ public class RejoinTest {
         List<String> got = new CopyOnWriteArrayList<>();
         SignalServer s = new SignalServer(got::add);
         s.start();
-        for (String path : new String[]{"loading", "alive", "kicked", "nope"}) {
+        for (String path : new String[]{"loading", "alive", "kicked", "frozen", "nope"}) {
             HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:8765/" + path).openConnection();
             assertEquals(path.equals("nope") ? 404 : 200, c.getResponseCode());
         }
         s.quit();
         s.join(3000);
         assertFalse(s.isAlive());
-        assertEquals("[loading, alive, kicked]", got.toString());
+        assertEquals("[loading, alive, kicked, frozen]", got.toString());
     }
 }

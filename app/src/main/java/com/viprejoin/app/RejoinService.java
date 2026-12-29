@@ -26,7 +26,7 @@ import java.util.concurrent.TimeUnit;
 /** Keeps running in the background, watches the signal from Delta and rejoins when it stops. */
 public class RejoinService extends Service implements SignalServer.Listener {
     static final String PREFS = "settings", LINK = "link", APP = "app", ROOT = "root", RUNNING = "running";
-    static final String ACTION_STOP = "stop";
+    static final String ACTION_STOP = "stop", ACTION_RESUME = "resume";
     private static final String CHANNEL = "rejoin";
     private static final long START_WAIT = 12_000;
 
@@ -39,6 +39,7 @@ public class RejoinService extends Service implements SignalServer.Listener {
     private SignalServer server;
     private PowerManager.WakeLock wakeLock;
     private RejoinBrain brain;
+    private ScreenWatch screen;
     private String deepLink, webLink, robloxApp;
     private boolean useRoot;
     private int rejoins, nudges;
@@ -64,9 +65,10 @@ public class RejoinService extends Service implements SignalServer.Listener {
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         showNotification("Starting...");
         // A null intent means Android restarted us after closing the app
+        boolean restarted = intent == null || ACTION_RESUME.equals(intent.getAction());
         boolean stop = intent != null && ACTION_STOP.equals(intent.getAction());
         String link = VipLink.toDeepLink(prefs.getString(LINK, ""));
-        if (stop || link == null || (intent == null && !prefs.getBoolean(RUNNING, false))) {
+        if (stop || link == null || (restarted && !prefs.getBoolean(RUNNING, false))) {
             prefs.edit().putBoolean(RUNNING, false).apply();
             if (stop) log("Stopped");
             stopSelf();
@@ -75,39 +77,59 @@ public class RejoinService extends Service implements SignalServer.Listener {
         prefs.edit().putBoolean(RUNNING, true).apply();
         shutDown();
         webLink = prefs.getString(LINK, "").trim();
-        begin(link, prefs.getString(APP, "com.roblox.client"), prefs.getBoolean(ROOT, false));
+        begin(link, prefs.getString(APP, "com.roblox.client"), prefs.getBoolean(ROOT, false), restarted);
         return START_STICKY;
     }
 
-    private void begin(String link, String app, boolean root) {
+    private void begin(String link, String app, boolean root, boolean restarted) {
         deepLink = link;
         robloxApp = app;
         useRoot = root;
         rejoins = 0;
         brain = new RejoinBrain();
+        screen = new ScreenWatch(this, app);
         active = true;
         wakeLock = ((PowerManager) getSystemService(Context.POWER_SERVICE))
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "viprejoin:watch");
         wakeLock.acquire();
-        try {
-            server = new SignalServer(this);
-            server.start();
-        } catch (IOException e) {
-            log("Can't listen for Delta: " + e.getMessage());
-        }
+        if (!listen()) log("Can't listen for Delta yet, will keep trying");
         thread = new HandlerThread("rejoin");
         thread.start();
         handler = new Handler(thread.getLooper());
-        log("Started");
-        handler.post(() -> { join(); handler.postDelayed(this::tick, 1000); });
+        log(restarted ? "Carrying on after a restart" : "Started");
+        if (!ScreenWatch.allowed(this)) log("Tip: allow Usage access so it notices faster when Roblox closes");
+        handler.post(() -> {
+            if (restarted) {
+                brain.onRestart(SystemClock.elapsedRealtime());
+                setStatus("Checking the game...");
+            } else join();
+            handler.postDelayed(this::tick, 1000);
+        });
+    }
+
+    private boolean listen() {
+        try {
+            server = new SignalServer(this);
+            server.start();
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     private void tick() {
-        switch (brain.tick(SystemClock.elapsedRealtime())) {
+        if (server == null && listen()) log("Listening for Delta");
+        switch (brain.tick(SystemClock.elapsedRealtime(), screen.offScreen())) {
             case JOIN:
                 rejoins++;
                 log(brain.reason + ", rejoining (#" + rejoins + ")");
                 join();
+                break;
+            case RESUME:
+                log("Roblox went quiet, bringing it back up");
+                openRoblox();
+                screen.reset();
+                brain.onResume(SystemClock.elapsedRealtime());
                 break;
             case NUDGE:
                 log("Not loading in yet, sending the link again");
@@ -116,7 +138,8 @@ public class RejoinService extends Service implements SignalServer.Listener {
                 brain.onNudge(SystemClock.elapsedRealtime());
                 break;
             case WARN_NO_SCRIPT:
-                log("Never heard from Delta. Check that the script is in auto exec. Not retrying, so you don't get kicked for nothing.");
+                log("Never heard from Delta. Check that the script is in auto exec. Until then it only rejoins if Roblox closes"
+                        + (ScreenWatch.allowed(this) ? "." : ", and that needs Usage access."));
                 setStatus("No signal from Delta");
                 break;
             default:
@@ -141,16 +164,28 @@ public class RejoinService extends Service implements SignalServer.Listener {
         SystemClock.sleep(1500);
         if (!active || brain != mine) return; // Stop was pressed meanwhile
         // Roblox ignores a link that arrives while it's still starting up
-        Intent home = getPackageManager().getLaunchIntentForPackage(robloxApp);
-        if (home != null) {
-            startActivity(home.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        if (openRoblox()) {
             log("Opened Roblox, waiting for it to start");
             SystemClock.sleep(START_WAIT);
             if (!active || brain != mine) return;
         }
         nudges = 0;
         sendLink(false);
+        screen.reset();
         mine.onJoin(SystemClock.elapsedRealtime());
+    }
+
+    /** Opens Roblox, or brings it back to the front if it's still running. */
+    private boolean openRoblox() {
+        Intent home = getPackageManager().getLaunchIntentForPackage(robloxApp);
+        if (home == null) return false;
+        try {
+            startActivity(home.setPackage(null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            return true;
+        } catch (RuntimeException e) {
+            log("Couldn't open Roblox: " + e.getMessage());
+            return false;
+        }
     }
 
     private void sendLink(boolean asWebLink) {
@@ -182,7 +217,7 @@ public class RejoinService extends Service implements SignalServer.Listener {
         if (current == null || !active) return;
         long now = SystemClock.elapsedRealtime();
         if (name.equals("alive")) {
-            if (current.onAlive(now)) {
+            if (current.onAlive(now) || status.startsWith("Checking")) {
                 log("In game");
                 setStatus("In game" + (rejoins > 0 ? " (rejoined " + rejoins + "x)" : ""));
             }
@@ -191,9 +226,9 @@ public class RejoinService extends Service implements SignalServer.Listener {
                 log("Loading into the game");
                 setStatus("Loading in...");
             }
-        } else if (current.onKicked(now)) {
-            log("Delta says you got disconnected");
-            setStatus("Disconnected");
+        } else if (current.onKicked(now, name.equals("frozen") ? "Game froze" : "Kicked or disconnected")) {
+            log(name.equals("frozen") ? "The game stopped getting anything from the server" : "Delta says you got disconnected");
+            setStatus(name.equals("frozen") ? "Frozen" : "Disconnected");
         }
     }
 
