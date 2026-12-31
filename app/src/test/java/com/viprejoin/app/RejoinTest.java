@@ -160,6 +160,96 @@ public class RejoinTest {
         assertEquals("Game froze", b.reason);
     }
 
+    /** Pretend phone: each app has an account, takes 20s to load, and signals every 5s while it's up. */
+    private static final class Phone {
+        final Fleet fleet;
+        final java.util.Map<Fleet.Clone, Long> up = new java.util.HashMap<>();
+        final java.util.Map<Fleet.Clone, Integer> joins = new java.util.HashMap<>(), session = new java.util.HashMap<>();
+        final java.util.Set<Fleet.Clone> broken = new java.util.HashSet<>();
+        long now = 1_000_000;
+        int sessions;
+
+        Phone(String... apps) { fleet = new Fleet(Arrays.asList(apps)); }
+
+        String account(Fleet.Clone c) { return "user_" + c.app; }
+
+        void signal(Fleet.Clone c, String kind) {
+            Fleet.Clone got = fleet.route("" + session.get(c), account(c), now);
+            assertSame("signal went to the wrong app", c, got);
+            if (kind.equals("alive")) c.brain.onAlive(now); else if (kind.equals("loading")) c.brain.onLoading(now); else c.brain.onKicked(now, "Kicked");
+        }
+
+        void run(long seconds) {
+            for (long end = now + seconds * 1000; now < end; now += 1000) {
+                for (Fleet.Clone c : fleet.clones) {
+                    Long since = up.get(c);
+                    if (since == null || broken.contains(c)) continue;
+                    long age = now - since;
+                    if (age == 10_000) signal(c, "loading");
+                    if (age >= 20_000 && age % 5_000 == 0) signal(c, "alive");
+                }
+                Fleet.Step step = fleet.next(now, c -> 0);
+                if (step == null) continue;
+                if (step.action == JOIN) {
+                    up.remove(step.clone);
+                    now += 15_000;
+                    fleet.onJoin(step.clone, now);
+                    up.put(step.clone, now);
+                    session.put(step.clone, ++sessions);
+                    joins.merge(step.clone, 1, Integer::sum);
+                } else if (step.action == NUDGE) step.clone.brain.onNudge(now);
+                else if (step.action == RESUME) step.clone.brain.onResume(now);
+            }
+        }
+    }
+
+    @Test public void launchesAllAndRejoinsOnlyTheOneThatDropped() {
+        Phone p = new Phone("a", "b", "c", "d");
+        p.run(300);
+        assertEquals(4, p.fleet.inGame());
+        for (Fleet.Clone c : p.fleet.clones) { assertEquals(p.account(c), c.user); assertEquals(1, (int) p.joins.get(c)); }
+        Fleet.Clone b = p.fleet.clones.get(1), d = p.fleet.clones.get(3);
+        p.up.remove(b); // crashed
+        p.signal(d, "kicked");
+        p.up.remove(d);
+        p.run(300);
+        assertEquals(4, p.fleet.inGame());
+        assertEquals("[1, 2, 1, 2]", Arrays.toString(p.fleet.clones.stream().map(p.joins::get).toArray()));
+    }
+
+    @Test public void oneBrokenAppDoesNotStopTheOthers() {
+        Phone p = new Phone("a", "b", "c");
+        p.broken.add(p.fleet.clones.get(0)); // stuck on the login screen
+        p.run(900);
+        assertEquals(2, p.fleet.inGame());
+        p.up.remove(p.fleet.clones.get(2));
+        p.run(400);
+        assertEquals(2, p.fleet.inGame());
+    }
+
+    @Test public void ignoresGamesThatWereAlreadyOpen() {
+        Fleet f = new Fleet(Arrays.asList("a", "b"));
+        assertNull(f.route("old", "Stranger", 1000));
+        f.onJoin(f.clones.get(0), 2000);
+        assertNull(f.route("old", "Stranger", 7000));
+        assertNull("old script without a name", f.route("", "", 7000));
+        assertSame(f.clones.get(0), f.route("new", "Alt1", 9000));
+        Fleet one = new Fleet(Arrays.asList("a"));
+        assertSame("one app still works with no name", one.clones.get(0), one.route("", "", 1));
+    }
+
+    @Test public void windowsFillTheScreen() {
+        for (int[] size : new int[][]{{1280, 720}, {720, 1280}}) for (int n = 2; n <= 9; n++) {
+            java.util.Set<String> spots = new java.util.HashSet<>();
+            for (int i = 0; i < n; i++) {
+                int[] t = Fleet.tile(i, n, size[0], size[1]);
+                assertTrue(t[0] >= 0 && t[1] >= 0 && t[2] <= size[0] && t[3] <= size[1] && t[2] - t[0] >= 200);
+                assertTrue("no overlap", spots.add(t[0] + "," + t[1]));
+            }
+        }
+        assertArrayEquals(new int[]{640, 360, 1280, 720}, Fleet.tile(3, 4, 1280, 720));
+    }
+
     @Rule public TemporaryFolder sd = new TemporaryFolder();
 
     private String installed(String folder) throws Exception {
@@ -195,15 +285,15 @@ public class RejoinTest {
 
     @Test public void server() throws Exception {
         List<String> got = new CopyOnWriteArrayList<>();
-        SignalServer s = new SignalServer(got::add);
+        SignalServer s = new SignalServer((name, session, user) -> got.add(name + session + user));
         s.start();
         for (String path : new String[]{"loading", "alive", "kicked", "frozen", "nope"}) {
-            HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:8765/" + path).openConnection();
+            HttpURLConnection c = (HttpURLConnection) new URL("http://127.0.0.1:8765/" + path + (path.equals("alive") ? "?s=12&u=Bob_1" : "")).openConnection();
             assertEquals(path.equals("nope") ? 404 : 200, c.getResponseCode());
         }
         s.quit();
         s.join(3000);
         assertFalse(s.isAlive());
-        assertEquals("[loading, alive, kicked, frozen]", got.toString());
+        assertEquals("[loading, alive12Bob_1, kicked, frozen]", got.toString());
     }
 }

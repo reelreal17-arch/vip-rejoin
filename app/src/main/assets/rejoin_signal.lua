@@ -8,9 +8,14 @@ local env = getgenv and getgenv() or _G
 local session = {}
 env.RejoinSignal = session
 
+-- Says which account this is, so the app can tell several Robloxes apart
+local Players = game:GetService("Players")
+while not Players.LocalPlayer do task.wait() end
+local who = "?s=" .. math.random(1, 1e9) .. "&u=" .. Players.LocalPlayer.Name
+
 local warned = false
 local function send(name)
-    local ok, res = pcall(httpRequest, { Url = BASE .. name, Method = "GET" })
+    local ok, res = pcall(httpRequest, { Url = BASE .. name .. who, Method = "GET" })
     local worked = ok and type(res) == "table" and res.StatusCode == 200
     if not worked and not warned then
         warned = true
@@ -40,7 +45,7 @@ task.spawn(pcall, function()
 end)
 
 if not game:IsLoaded() then game.Loaded:Wait() end
-local player = game:GetService("Players").LocalPlayer
+local player = Players.LocalPlayer
 if not player.Character then player.CharacterAdded:Wait() end
 
 -- Nothing coming in from the server for 30 seconds means the game is frozen, even if it still looks open

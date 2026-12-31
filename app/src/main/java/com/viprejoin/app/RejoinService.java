@@ -10,6 +10,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
@@ -19,13 +20,20 @@ import android.os.SystemClock;
 import java.io.IOException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 
 /** Keeps running in the background, watches the signal from Delta and rejoins when it stops. */
 public class RejoinService extends Service implements SignalServer.Listener {
-    static final String PREFS = "settings", LINK = "link", APP = "app", ROOT = "root", RUNNING = "running";
+    static final String PREFS = "settings", LINK = "link", APP = "app", APPS = "apps", USER = "user:", ROOT = "root", RUNNING = "running";
     static final String ACTION_STOP = "stop", ACTION_RESUME = "resume";
     private static final String CHANNEL = "rejoin";
     private static final long START_WAIT = 12_000;
@@ -38,11 +46,10 @@ public class RejoinService extends Service implements SignalServer.Listener {
     private Handler handler;
     private SignalServer server;
     private PowerManager.WakeLock wakeLock;
-    private RejoinBrain brain;
-    private ScreenWatch screen;
-    private String deepLink, webLink, robloxApp;
+    private volatile Fleet fleet;
+    private final Map<Fleet.Clone, ScreenWatch> screens = new HashMap<>();
+    private String deepLink, webLink;
     private boolean useRoot;
-    private int rejoins, nudges;
 
     static String logText() {
         synchronized (LOG) {
@@ -52,10 +59,17 @@ public class RejoinService extends Service implements SignalServer.Listener {
         }
     }
 
+    /** The ticked Roblox apps, always in the same order. */
+    static List<String> pickedApps(SharedPreferences prefs) {
+        Set<String> picked = prefs.getStringSet(APPS, null);
+        if (picked == null || picked.isEmpty()) return Collections.singletonList(prefs.getString(APP, "com.roblox.client"));
+        return new ArrayList<>(new TreeSet<>(picked));
+    }
+
     static void log(String text) {
         synchronized (LOG) {
             LOG.addFirst(new SimpleDateFormat("h:mm:ss a", Locale.US).format(new Date()) + "  " + text);
-            while (LOG.size() > 60) LOG.removeLast();
+            while (LOG.size() > 150) LOG.removeLast();
         }
     }
 
@@ -77,17 +91,21 @@ public class RejoinService extends Service implements SignalServer.Listener {
         prefs.edit().putBoolean(RUNNING, true).apply();
         shutDown();
         webLink = prefs.getString(LINK, "").trim();
-        begin(link, prefs.getString(APP, "com.roblox.client"), prefs.getBoolean(ROOT, false), restarted);
+        begin(link, pickedApps(prefs), prefs.getBoolean(ROOT, false), restarted);
         return START_STICKY;
     }
 
-    private void begin(String link, String app, boolean root, boolean restarted) {
+    private void begin(String link, List<String> apps, boolean root, boolean restarted) {
         deepLink = link;
-        robloxApp = app;
         useRoot = root;
-        rejoins = 0;
-        brain = new RejoinBrain();
-        screen = new ScreenWatch(this, app);
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        Fleet mine = new Fleet(apps);
+        screens.clear();
+        for (Fleet.Clone c : mine.clones) {
+            screens.put(c, new ScreenWatch(this, c.app, mine.many()));
+            if (restarted) c.user = prefs.getString(USER + c.app, "");
+        }
+        fleet = mine;
         active = true;
         wakeLock = ((PowerManager) getSystemService(Context.POWER_SERVICE))
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "viprejoin:watch");
@@ -96,13 +114,16 @@ public class RejoinService extends Service implements SignalServer.Listener {
         thread = new HandlerThread("rejoin");
         thread.start();
         handler = new Handler(thread.getLooper());
-        log(restarted ? "Carrying on after a restart" : "Started");
+        log(restarted ? "Carrying on after a restart" : mine.many() ? "Started with " + apps.size() + " Robloxes" : "Started");
         if (!ScreenWatch.allowed(this)) log("Tip: allow Usage access so it notices faster when Roblox closes");
         handler.post(() -> {
             if (restarted) {
-                brain.onRestart(SystemClock.elapsedRealtime());
-                setStatus("Checking the game...");
-            } else join();
+                for (Fleet.Clone c : mine.clones) {
+                    c.started = true;
+                    c.brain.onRestart(SystemClock.elapsedRealtime());
+                    setState(c, "Checking");
+                }
+            } else if (mine.many()) closeAll(mine);
             handler.postDelayed(this::tick, 1000);
         });
     }
@@ -119,88 +140,122 @@ public class RejoinService extends Service implements SignalServer.Listener {
 
     private void tick() {
         if (server == null && listen()) log("Listening for Delta");
-        switch (brain.tick(SystemClock.elapsedRealtime(), screen.offScreen())) {
+        Fleet mine = fleet;
+        Fleet.Step step = mine.next(SystemClock.elapsedRealtime(), c -> screens.get(c).offScreen());
+        if (step != null) run(mine, step.clone, step.action);
+        Handler next = handler;
+        if (next != null) next.postDelayed(this::tick, 1000);
+    }
+
+    private void run(Fleet mine, Fleet.Clone c, RejoinBrain.Action action) {
+        switch (action) {
             case JOIN:
-                rejoins++;
-                log(brain.reason + ", rejoining (#" + rejoins + ")");
-                join();
+                if (c.started) {
+                    c.rejoins++;
+                    log(c, c.brain.reason + ", rejoining (#" + c.rejoins + ")");
+                }
+                join(mine, c);
                 break;
             case RESUME:
-                log("Roblox went quiet, bringing it back up");
-                openRoblox();
-                screen.reset();
-                brain.onResume(SystemClock.elapsedRealtime());
+                log(c, "Roblox went quiet, bringing it back up");
+                openRoblox(c);
+                screens.get(c).reset();
+                c.brain.onResume(SystemClock.elapsedRealtime());
                 break;
             case NUDGE:
-                log("Not loading in yet, sending the link again");
-                nudges++;
-                sendLink(nudges % 2 == 0); // every other time as a normal web link
-                brain.onNudge(SystemClock.elapsedRealtime());
+                log(c, "Not loading in yet, sending the link again");
+                c.nudges++;
+                sendLink(c, c.nudges % 2 == 0); // every other time as a normal web link
+                c.brain.onNudge(SystemClock.elapsedRealtime());
                 break;
             case WARN_NO_SCRIPT:
-                log("Never heard from Delta. Check that the script is in auto exec. Until then it only rejoins if Roblox closes"
+                log(c, "Never heard from Delta. Check that the script is in auto exec. Until then it only rejoins if Roblox closes"
                         + (ScreenWatch.allowed(this) ? "." : ", and that needs Usage access."));
-                setStatus("No signal from Delta");
+                setState(c, "No signal from Delta");
                 break;
             default:
         }
-        handler.postDelayed(this::tick, 1000);
     }
 
     /** Closes Roblox, opens it fresh, waits for its home screen, then sends the VIP link. */
-    private void join() {
-        RejoinBrain mine = brain;
-        setStatus("Joining...");
-        if (!(useRoot && closeWithRoot())) {
-            // Without root an app can only be closed once it's in the background, so go home first
-            startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            SystemClock.sleep(2000);
-            ActivityManager manager = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
-            manager.killBackgroundProcesses(robloxApp);
-            SystemClock.sleep(1000);
-            manager.killBackgroundProcesses(robloxApp);
+    private void join(Fleet mine, Fleet.Clone c) {
+        setState(c, "Joining");
+        if (!(useRoot && closeWithRoot(c.app))) {
+            // Without root an app can only be closed once it's in the background, so go home first.
+            // Not with several, because that would hide the ones that are playing.
+            if (!mine.many()) {
+                goHome();
+                kill(c.app);
+                SystemClock.sleep(1000);
+            }
+            kill(c.app);
         }
         SystemClock.sleep(1500);
-        if (!active || brain != mine) return; // Stop was pressed meanwhile
+        if (!active || fleet != mine) return; // Stop was pressed meanwhile
         // Roblox ignores a link that arrives while it's still starting up
-        if (openRoblox()) {
-            log("Opened Roblox, waiting for it to start");
+        if (openRoblox(c)) {
+            log(c, "Opened Roblox, waiting for it to start");
             SystemClock.sleep(START_WAIT);
-            if (!active || brain != mine) return;
+            if (!active || fleet != mine) return;
         }
-        nudges = 0;
-        sendLink(false);
-        screen.reset();
-        mine.onJoin(SystemClock.elapsedRealtime());
+        c.nudges = 0;
+        sendLink(c, false);
+        screens.get(c).reset();
+        mine.onJoin(c, SystemClock.elapsedRealtime());
+    }
+
+    /** Clean start, so signals from games that were already open don't get mixed up. */
+    private void closeAll(Fleet mine) {
+        boolean home = false;
+        for (Fleet.Clone c : mine.clones) {
+            if (useRoot && closeWithRoot(c.app)) continue;
+            if (!home) goHome();
+            home = true;
+            kill(c.app);
+        }
+    }
+
+    private void goHome() {
+        startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        SystemClock.sleep(2000);
+    }
+
+    private void kill(String app) {
+        ((ActivityManager) getSystemService(ACTIVITY_SERVICE)).killBackgroundProcesses(app);
     }
 
     /** Opens Roblox, or brings it back to the front if it's still running. */
-    private boolean openRoblox() {
-        Intent home = getPackageManager().getLaunchIntentForPackage(robloxApp);
+    private boolean openRoblox(Fleet.Clone c) {
+        Intent home = getPackageManager().getLaunchIntentForPackage(c.app);
         if (home == null) return false;
         try {
-            startActivity(home.setPackage(null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            startActivity(home.setPackage(null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), spot(c));
             return true;
         } catch (RuntimeException e) {
-            log("Couldn't open Roblox: " + e.getMessage());
+            log(c, "Couldn't open Roblox: " + e.getMessage());
             return false;
         }
     }
 
-    private void sendLink(boolean asWebLink) {
+    private void sendLink(Fleet.Clone c, boolean asWebLink) {
         try {
-            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(asWebLink ? webLink : deepLink)).setPackage(robloxApp)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            log(asWebLink ? "Sent the VIP link (web version)" : "Sent the VIP link");
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(asWebLink ? webLink : deepLink)).setPackage(c.app)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), spot(c));
+            log(c, asWebLink ? "Sent the VIP link (web version)" : "Sent the VIP link");
         } catch (RuntimeException e) {
-            log("Couldn't open Roblox (" + robloxApp + "): " + e.getMessage());
+            log(c, "Couldn't open Roblox (" + c.app + "): " + e.getMessage());
         }
     }
 
-    private boolean closeWithRoot() {
+    private Bundle spot(Fleet.Clone c) {
+        Fleet mine = fleet;
+        return mine.many() ? Windows.spot(this, mine.clones.indexOf(c), mine.clones.size()) : null;
+    }
+
+    private boolean closeWithRoot(String app) {
         try {
-            Process p = new ProcessBuilder("su", "-c", "am force-stop " + robloxApp).redirectErrorStream(true).start();
+            Process p = new ProcessBuilder("su", "-c", "am force-stop " + app).redirectErrorStream(true).start();
             if (p.waitFor(10, TimeUnit.SECONDS) && p.exitValue() == 0) return true;
             p.destroy();
         } catch (IOException e) {
@@ -212,29 +267,60 @@ public class RejoinService extends Service implements SignalServer.Listener {
         return false;
     }
 
-    @Override public void onSignal(String name) {
-        RejoinBrain current = brain;
-        if (current == null || !active) return;
+    @Override public void onSignal(String name, String session, String user) {
+        Fleet mine = fleet;
+        if (mine == null || !active) return;
         long now = SystemClock.elapsedRealtime();
+        String before = mine.many() ? users(mine) : "";
+        Fleet.Clone c = mine.route(session, user, now);
+        if (c == null) return;
+        if (mine.many() && !before.equals(users(mine))) {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(USER + c.app, c.user).apply();
+            log("This is " + c.user + "'s Roblox (" + c.app + ")");
+        }
         if (name.equals("alive")) {
-            if (current.onAlive(now) || status.startsWith("Checking")) {
-                log("In game");
-                setStatus("In game" + (rejoins > 0 ? " (rejoined " + rejoins + "x)" : ""));
+            if (c.brain.onAlive(now) || c.state.equals("Checking")) {
+                log(c, "In game");
+                setState(c, "In game" + (c.rejoins > 0 ? " (rejoined " + c.rejoins + "x)" : ""));
             }
         } else if (name.equals("loading")) {
-            if (current.onLoading(now)) {
-                log("Loading into the game");
-                setStatus("Loading in...");
+            if (c.brain.onLoading(now)) {
+                log(c, "Loading into the game");
+                setState(c, "Loading in");
             }
-        } else if (current.onKicked(now, name.equals("frozen") ? "Game froze" : "Kicked or disconnected")) {
-            log(name.equals("frozen") ? "The game stopped getting anything from the server" : "Delta says you got disconnected");
-            setStatus(name.equals("frozen") ? "Frozen" : "Disconnected");
+        } else if (c.brain.onKicked(now, name.equals("frozen") ? "Game froze" : "Kicked or disconnected")) {
+            log(c, name.equals("frozen") ? "The game stopped getting anything from the server" : "Delta says you got disconnected");
+            setState(c, name.equals("frozen") ? "Frozen" : "Disconnected");
         }
     }
 
-    private void setStatus(String text) {
-        status = text;
-        if (active) getSystemService(NotificationManager.class).notify(1, notification(text));
+    private static String users(Fleet mine) {
+        StringBuilder out = new StringBuilder();
+        for (Fleet.Clone c : mine.clones) out.append(c.user).append(' ');
+        return out.toString();
+    }
+
+    private static String name(Fleet.Clone c) {
+        return c.user.isEmpty() ? c.app.replaceFirst("^com\\.", "") : c.user;
+    }
+
+    private void log(Fleet.Clone c, String text) {
+        Fleet mine = fleet;
+        log(mine != null && mine.many() ? name(c) + ": " + text : text);
+    }
+
+    private void setState(Fleet.Clone c, String text) {
+        c.state = text;
+        Fleet mine = fleet;
+        if (!active || mine == null) return;
+        String summary = text;
+        if (mine.many()) {
+            StringBuilder out = new StringBuilder(mine.inGame() + " of " + mine.clones.size() + " in game");
+            for (Fleet.Clone each : mine.clones) out.append('\n').append(name(each)).append(": ").append(each.state);
+            summary = out.toString();
+        }
+        status = summary;
+        getSystemService(NotificationManager.class).notify(1, notification(summary));
     }
 
     private void showNotification(String text) {
@@ -251,7 +337,8 @@ public class RejoinService extends Service implements SignalServer.Listener {
         return new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_note)
                 .setContentTitle("VIP Rejoin")
-                .setContentText(text)
+                .setContentText(text.split("\n")[0])
+                .setStyle(new Notification.BigTextStyle().bigText(text))
                 .setContentIntent(open)
                 .setOngoing(true)
                 .addAction(new Notification.Action.Builder(null, "Stop", stop).build())
